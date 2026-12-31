@@ -1,0 +1,450 @@
+# frozen_string_literal: true
+
+require "socket"
+require "openssl"
+require_relative "errors"
+require_relative "cbor"
+require_relative "frame"
+require_relative "subscription"
+require_relative "commands"
+
+module Tremula
+  # Multiplexed binary CBOR client for Tremula.
+  #
+  # A background reader thread demultiplexes `Response`, `Error`, and `Push`
+  # frames by request ID so a single connection can run concurrent requests,
+  # pipelines, and live push subscriptions simultaneously.
+  class Client
+    include Commands
+
+    DEFAULT_PORT       = 7420
+    MAX_PIPELINE_BATCH = 16_384
+    WRITE_CHUNK_SIZE   = 16_384
+
+    NotSentError = Tremula::NotSentError
+
+    # Waiter for a contiguous range of pipelined request IDs `[base_id, base_id + count)`.
+    class PipelineBatch
+      attr_reader :base_id, :count, :frames, :done
+
+      def initialize(base_id, count)
+        @base_id = base_id
+        @count = count
+        @frames = Array.new(count)
+        @remaining = count
+        @done = Queue.new
+      end
+
+      def covers?(id)
+        offset = id - @base_id
+        offset >= 0 && offset < @count
+      end
+
+      def deliver(frame)
+        @frames[frame.id - @base_id] = frame
+        @remaining -= 1
+        if @remaining == 0
+          @done.push(true)
+          true
+        else
+          false
+        end
+      end
+    end
+    private_constant :PipelineBatch
+
+    # Opens a client, yields it, and ensures it is closed when the block returns.
+    def self.open(**kwargs)
+      client = new(**kwargs)
+      return client unless block_given?
+
+      begin
+        yield client
+      ensure
+        client.close
+      end
+    end
+
+    # Connects over a Unix domain socket.
+    def self.unix(path, token: nil)
+      sock = UNIXSocket.new(path)
+      new(socket: sock, token: token)
+    end
+
+    def initialize(
+      host: "127.0.0.1",
+      port: DEFAULT_PORT,
+      tls: false,
+      tls_ca: nil,
+      tls_name: nil,
+      token: nil,
+      connect_timeout: nil,
+      socket: nil
+    )
+      @socket = socket || connect_socket(host, port, tls: tls, tls_ca: tls_ca, tls_name: tls_name, connect_timeout: connect_timeout)
+      @write_mutex = Mutex.new
+      @state_mutex = Mutex.new
+      @next_id = 1
+      @pending = {}
+      @batches = []
+      @subscriptions = {}
+      @closed = false
+      @close_reason = nil
+
+      @reader_thread = Thread.new { reader_loop }
+      @reader_thread.report_on_exception = false
+
+      if token
+        begin
+          auth(token)
+        rescue StandardError
+          close
+          raise
+        end
+      end
+    end
+
+    def close
+      shut_down("Client is closed")
+      if @reader_thread && @reader_thread != Thread.current
+        @reader_thread.join(0.5)
+      end
+      nil
+    end
+
+    def closed?
+      @state_mutex.synchronize { @closed }
+    end
+
+    # Sends a command request and waits for its response.
+    #
+    # Accepts either `call(request, forwarded: false, timeout: nil)` or
+    # `call(op, path = nil, value = nil, opts = nil, params: nil, forwarded: false, timeout: nil)`.
+    def call(op_or_request, path = nil, value = nil, opts = nil, params: nil, forwarded: false, timeout: nil)
+      request =
+        if op_or_request.is_a?(Request)
+          op_or_request
+        else
+          merged_opts = opts
+          if params
+            merged_opts = merged_opts ? merged_opts.dup : {}
+            merged_opts["params"] = params
+          end
+          Request.new(op_or_request, path, value, merged_opts)
+        end
+
+      flags = forwarded ? Frame::FLAG_FORWARDED : Frame::FLAG_NONE
+      waiter = Queue.new
+      id = register(1) { |new_id| @pending[new_id] = waiter }
+
+      begin
+        write_frames(id, flags, [request])
+        frame = await_queue(waiter, timeout: timeout)
+        unwrap_frame(frame)
+      rescue StandardError
+        @state_mutex.synchronize { @pending.delete(id) }
+        raise
+      end
+    end
+
+    # Prepares a path template on this connection and returns its 6-byte `"PH"` handle.
+    def prepare_path(path)
+      call("path.prepare", path)
+    end
+
+    # Sends a fire-and-forget request with `NO_REPLY` flag and ID `0`.
+    def send_no_reply(op, path = nil, value = nil, opts = nil)
+      raise closed_error if closed?
+
+      request = op.is_a?(Request) ? op : Request.new(op, path, value, opts)
+      write_frames(Frame::CONNECTION_ID, Frame::FLAG_NO_REPLY, [request])
+      nil
+    end
+
+    # Sends a batch of requests pipelined on this connection (coalesced write) and
+    # returns their results in order.
+    def pipeline(requests)
+      coerced = requests.map { |req| Request.coerce(req) }
+      results = []
+      offset = 0
+      while offset < coerced.length
+        count = [MAX_PIPELINE_BATCH, coerced.length - offset].min
+        slice = coerced[offset, count]
+        pipeline_batch(slice).each { |frame| results << unwrap_frame(frame) }
+        offset += count
+      end
+      results
+    end
+
+    # --- Live Push Subscriptions ---
+
+    def watch(path = ".", buffer_size: 64)
+      subscribe(Request.new("watch", path), buffer_size: buffer_size)
+    end
+
+    def stream_follow(path, after: "$", buffer_size: 64)
+      subscribe(Request.new("stream.follow", path, nil, { "after" => after }), buffer_size: buffer_size)
+    end
+
+    def live_query(query_path, buffer_size: 64)
+      subscribe(Request.new("live_query", query_path), buffer_size: buffer_size)
+    end
+
+    def subscribe(request, buffer_size: 64, forwarded: false)
+      req = Request.coerce(request)
+      flags = forwarded ? Frame::FLAG_FORWARDED : Frame::FLAG_NONE
+      waiter = Queue.new
+      sub = nil
+      id = register(1) do |new_id|
+        @pending[new_id] = waiter
+        sub = Subscription.new(id: new_id, path: req.path.is_a?(String) ? req.path : ".", buffer_size: buffer_size)
+        @subscriptions[new_id] = sub
+      end
+
+      begin
+        write_frames(id, flags, [req])
+        sub.acknowledge(unwrap_frame(await_queue(waiter)))
+      rescue StandardError
+        @state_mutex.synchronize do
+          @pending.delete(id)
+          @subscriptions.delete(id)
+        end
+        sub.close_stream
+        raise
+      end
+      sub
+    end
+
+    def unsubscribe(sub)
+      active = @state_mutex.synchronize { @subscriptions[sub.id].equal?(sub) }
+      return false unless active
+
+      was_active = call("unsubscribe", nil, sub.id)
+      @state_mutex.synchronize { @subscriptions.delete(sub.id) if @subscriptions[sub.id].equal?(sub) }
+      sub.close_stream
+      was_active
+    end
+
+    private
+
+    def connect_socket(host, port, tls:, tls_ca:, tls_name:, connect_timeout:)
+      tcp =
+        if connect_timeout
+          Socket.tcp(host, port, connect_timeout: connect_timeout)
+        else
+          TCPSocket.new(host, port)
+        end
+      tcp.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+      tcp.sync = true
+      return tcp unless tls
+
+      ctx =
+        if tls.is_a?(OpenSSL::SSL::SSLContext)
+          tls
+        else
+          c = OpenSSL::SSL::SSLContext.new
+          c.set_params
+          c
+        end
+      ctx.ca_file = tls_ca if tls_ca
+
+      sni_host = tls_name || host
+      ssl = OpenSSL::SSL::SSLSocket.new(tcp, ctx)
+      ssl.hostname = sni_host
+      ssl.sync_close = true
+      ssl.connect
+      ssl.post_connection_check(sni_host) unless ctx.verify_mode == OpenSSL::SSL::VERIFY_NONE
+      ssl
+    rescue StandardError
+      tcp&.close rescue nil
+      raise
+    end
+
+    def pipeline_batch(requests)
+      count = requests.length
+      batch = nil
+      id = register(count) do |base_id|
+        batch = PipelineBatch.new(base_id, count)
+        @batches << batch
+      end
+
+      begin
+        write_frames(id, Frame::FLAG_NONE, requests)
+      rescue StandardError => e
+        shut_down("Pipeline was interrupted: #{e.message}")
+        raise
+      end
+
+      await_queue(batch.done)
+      batch.frames
+    end
+
+    def register(count)
+      @state_mutex.synchronize do
+        raise NotSentError, (@close_reason || "Connection closed") if @closed
+
+        base = @next_id
+        wrapped = false
+        loop do
+          if base + count - 1 > 0xffff
+            raise Error, "No free request ids on this connection" if wrapped
+
+            wrapped = true
+            base = 1
+          end
+          busy = highest_id_in_use(base, count)
+          break unless busy
+
+          base = busy + 1
+        end
+        @next_id = base + count
+        yield base
+        base
+      end
+    end
+
+    def highest_id_in_use(base, count)
+      last = base + count - 1
+      highest = nil
+      if count == 1
+        highest = base if @pending.key?(base) || @subscriptions.key?(base)
+      else
+        @pending.each_key { |used| highest = used if used >= base && used <= last && (highest.nil? || used > highest) }
+        @subscriptions.each_key { |used| highest = used if used >= base && used <= last && (highest.nil? || used > highest) }
+      end
+      @batches.each do |batch|
+        batch_last = batch.base_id + batch.count - 1
+        if batch.base_id <= last && batch_last >= base
+          highest = batch_last if highest.nil? || batch_last > highest
+        end
+      end
+      highest
+    end
+
+    def write_frames(start_id, flags, requests)
+      @write_mutex.synchronize do
+        buf = String.new(capacity: 256, encoding: Encoding::BINARY)
+        next_id = start_id
+        requests.each do |req|
+          buf << Frame.encode_request(req, id: next_id, flags: flags)
+          if buf.bytesize >= WRITE_CHUNK_SIZE
+            write_all(buf)
+            buf.clear
+          end
+          next_id = (next_id + 1) & 0xffff unless next_id == Frame::CONNECTION_ID
+        end
+        write_all(buf) unless buf.empty?
+        @socket.flush if @socket.respond_to?(:flush)
+      rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
+        shut_down(e.message || "Write failed")
+        raise
+      end
+    end
+
+    def write_all(data)
+      offset = 0
+      total = data.bytesize
+      while offset < total
+        written = @socket.write(offset == 0 ? data : data.byteslice(offset, total - offset))
+        raise IOError, "Socket write returned 0 bytes" if written.nil? || written == 0
+
+        offset += written
+      end
+    end
+
+    def await_queue(queue, timeout: nil)
+      result = timeout.nil? ? queue.pop : queue.pop(timeout: timeout)
+      if result.nil?
+        if queue.closed?
+          raise closed_error
+        else
+          shut_down("No reply within #{timeout} seconds")
+          raise closed_error
+        end
+      end
+      result
+    rescue ClosedQueueError
+      raise closed_error
+    end
+
+    def closed_error
+      reason = @state_mutex.synchronize { @close_reason }
+      IOError.new(reason || "Connection closed")
+    end
+
+    def shut_down(reason)
+      @state_mutex.synchronize do
+        return if @closed
+
+        @closed = true
+        @close_reason = reason
+        @pending.each_value(&:close)
+        @pending.clear
+        @batches.each { |b| b.done.close }
+        @batches.clear
+        @subscriptions.each_value(&:close_stream)
+        @subscriptions.clear
+      end
+      @socket.close rescue nil
+    end
+
+    def reader_loop
+      until closed?
+        frame = Frame.read(@socket)
+        if frame.nil?
+          shut_down("Server closed connection")
+          return
+        end
+
+        if frame.response? || frame.error?
+          if frame.id == Frame::CONNECTION_ID
+            err = frame.error? ? frame.decode_error.message : "Unexpected id 0 response"
+            shut_down("Server closed the connection: #{err}")
+            return
+          end
+          deliver_reply(frame)
+        elsif frame.push?
+          deliver_push(frame)
+        else
+          raise ProtocolError, "Unexpected Request frame from server"
+        end
+      end
+    rescue StandardError => e
+      shut_down(e.message || "Connection closed")
+    end
+
+    def deliver_reply(frame)
+      @state_mutex.synchronize do
+        if (waiter = @pending.delete(frame.id))
+          waiter.push(frame)
+        elsif (idx = @batches.index { |b| b.covers?(frame.id) })
+          @batches.delete_at(idx) if @batches[idx].deliver(frame)
+        end
+      end
+    end
+
+    def deliver_push(frame)
+      sub = @state_mutex.synchronize do
+        frame.end_of_stream? ? @subscriptions.delete(frame.id) : @subscriptions[frame.id]
+      end
+      return unless sub
+
+      delivered = sub.deliver(frame.decode_payload)
+      if frame.end_of_stream?
+        sub.close_stream
+      elsif !delivered
+        Thread.new do
+          unsubscribe(sub)
+        rescue StandardError
+          nil
+        end
+      end
+    end
+
+    def unwrap_frame(frame)
+      raise frame.decode_error if frame.error?
+
+      frame.decode_payload
+    end
+  end
+end
