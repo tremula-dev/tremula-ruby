@@ -532,6 +532,71 @@ module Tremula
       call("index.query", nil, value, opts)
     end
 
+    # --- Objects ---
+
+    # Has an object do something (see `guides/OBJECTS.md` of the server). `path` ends with the name of the
+    # method, and `arguments` is a map. Unless `consistency` says something else, this waits until the effects
+    # are durable.
+    #
+    #   client.call_method("sales.shoes.reserve", { "quantity" => 2 })
+    #
+    # Raises `ClientError` with the code `REFUSED` if the method returned an error. Nothing has changed then.
+    def call_method(path, arguments = nil, consistency: nil)
+      call("call", path, Mapper.to_value(arguments), build_opts(consistency: consistency))
+    end
+
+    # Asks the gates whether what is at `path` already would be accepted. Changes nothing.
+    def gate_check(path = ".", examples: 20)
+      call("gate.check", path, nil, { "examples" => examples })
+    end
+
+    # --- Plugins ---
+
+    # Uploads a component or its settings. Returns the hash that `plugin_attach` needs.
+    def plugin_put(bytes)
+      call("plugin.put", nil, Bytes.new(bytes))["digest"]
+    end
+
+    # Attaches a component to the objects at `pattern`, or replaces the one with the same pattern and name.
+    # `component` and `settings` are hashes from `plugin_put`. Without `component`, everything that isn't given
+    # stays as it is.
+    #
+    # Returns once all nodes use it, which can take more than 30 seconds. If it validates changes, everything that
+    # is there already is checked first. If any of that is refused, this raises `ClientError` with the code
+    # `INVALIDDATA` and changes nothing, unless `force` is true. See `guides/GATES.md` of the server for what the
+    # result has.
+    def plugin_attach(pattern, name, component = nil, settings = nil, report: nil, instructions: nil, isolated: nil, force: false)
+      opts = { "pattern" => pattern, "name" => name }
+      opts["component"] = component unless component.nil?
+      opts["settings"] = settings unless settings.nil?
+      opts["mode"] = report ? "report" : "enforce" unless report.nil?
+      opts["instructions"] = instructions unless instructions.nil?
+      opts["isolated"] = isolated unless isolated.nil?
+      opts["force"] = true if force
+      call("plugin.attach", nil, nil, opts)
+    end
+
+    # Goes back to the version of a plugin that was there before.
+    def plugin_roll_back(pattern, name, force: false)
+      opts = { "pattern" => pattern, "name" => name, "former" => true }
+      opts["force"] = true if force
+      call("plugin.attach", nil, nil, opts)
+    end
+
+    def plugin_detach(pattern, name)
+      call("plugin.detach", nil, nil, { "pattern" => pattern, "name" => name })
+    end
+
+    # What is attached, and which nodes can use it.
+    def plugin_list
+      call("plugin.list")
+    end
+
+    # Deletes components and settings that aren't attached, and weren't until the last change. Returns their hashes.
+    def plugin_prune
+      call("plugin.prune")["deleted"]
+    end
+
     private
 
     def build_opts(
