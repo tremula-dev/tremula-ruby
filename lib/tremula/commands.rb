@@ -32,8 +32,8 @@ module Tremula
       call("dbsize")
     end
 
-    def flush
-      call("flush")
+    def flush(consistency: nil)
+      call("flush", nil, nil, build_opts(consistency: consistency))
     end
 
     def save(all: false)
@@ -95,6 +95,14 @@ module Tremula
 
     def get_as(path, model_class, params: nil, consistency: nil)
       get(path, params: params, consistency: consistency, as: model_class)
+    end
+
+    # Like `get_as`, but raises `Error` if the path does not exist.
+    def get!(path, as:, params: nil, consistency: nil)
+      value = get(path, params: params, consistency: consistency, as: as)
+      raise Error, "Path not found: #{path.inspect}" if value.nil?
+
+      value
     end
 
     def get_meta(path, params: nil, consistency: nil)
