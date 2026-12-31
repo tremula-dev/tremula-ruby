@@ -162,16 +162,20 @@ module Tremula
     # Sends a batch of requests pipelined on this connection (coalesced write) and
     # returns their results in order.
     def pipeline(requests)
+      pipeline_outcomes(requests).each { |outcome| raise outcome if outcome.is_a?(Exception) }
+    end
+
+    # Like `pipeline`, but returns what has become of each request: its result, or an exception. Those that
+    # certainly weren't sent have a `NotSentError`.
+    # :nodoc:
+    def pipeline_outcomes(requests)
       coerced = requests.map { |req| Request.coerce(req) }
-      results = []
-      offset = 0
-      while offset < coerced.length
-        count = [MAX_PIPELINE_BATCH, coerced.length - offset].min
-        slice = coerced[offset, count]
-        pipeline_batch(slice).each { |frame| results << unwrap_frame(frame) }
-        offset += count
+      outcomes = []
+      coerced.each_slice(MAX_PIPELINE_BATCH) do |slice|
+        outcomes.concat(pipeline_batch(slice))
+        break if outcomes.any?(Exception)
       end
-      results
+      outcomes.fill(outcomes.length...coerced.length) { NotSentError.new("An earlier request of the pipeline failed") }
     end
 
     # --- Live Push Subscriptions ---
@@ -246,23 +250,35 @@ module Tremula
       raise
     end
 
+    # Returns an outcome for each request.
     def pipeline_batch(requests)
       count = requests.length
       batch = nil
-      id = register(count) do |base_id|
-        batch = PipelineBatch.new(base_id, count)
-        @batches << batch
+      begin
+        id = register(count) do |base_id|
+          batch = PipelineBatch.new(base_id, count)
+          @batches << batch
+        end
+      rescue Error => e
+        return Array.new(count, e)
       end
 
+      error = nil
       begin
         write_frames(id, Frame::FLAG_NONE, requests)
+        await_queue(batch.done)
       rescue StandardError => e
         shut_down("Pipeline was interrupted: #{e.message}")
-        raise
+        error = e
       end
+      # Some may have been answered before the connection was lost.
+      batch.frames.map { |frame| frame ? outcome_of(frame) : error }
+    end
 
-      await_queue(batch.done)
-      batch.frames
+    def outcome_of(frame)
+      unwrap_frame(frame)
+    rescue StandardError => e
+      e
     end
 
     def register(count)

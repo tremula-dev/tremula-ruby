@@ -302,15 +302,18 @@ module Tremula
       attempts = 0
       loop do
         attempts += 1
+        sent = false
         begin
           snap = current_snapshot
           slot = slot_of(request, snap.router)
           node = target(snap, request, slot, writes: false)
-          return send_to(node) { |client| client.call(request) }
-        rescue ClientError => e
-          raise unless e.code == "TRYAGAIN" && attempts < ATTEMPTS
-        rescue IOError, SystemCallError, OpenSSL::SSL::SSLError, NotSentError
-          raise if attempts >= ATTEMPTS
+          return send_to(node) do |client|
+            sent = true
+            client.call(request)
+          end
+        rescue ClientError, IOError, SystemCallError, OpenSSL::SSL::SSLError, NotSentError => e
+          raise if !temporary_error?(e) || attempts >= ATTEMPTS
+          raise if once_only?(request) && sent && !e.is_a?(NotSentError)
         end
         try_elsewhere(attempts)
       end
@@ -336,7 +339,8 @@ module Tremula
         end
       end
 
-      results
+      # Only requests that mustn't be repeated leave an error here.
+      results.each { |result| raise result if result.is_a?(Exception) }
     end
 
     private
@@ -365,6 +369,14 @@ module Tremula
 
     def write_op?(request)
       WRITE_OPS.include?(request.op)
+    end
+
+    # Going back to the former version of a plugin exchanges the two, so doing it twice undoes it. It is only
+    # repeated if it certainly wasn't sent: even after `TRYAGAIN`, it may have happened.
+    def once_only?(request)
+      return false unless request.op == "plugin.attach" && request.opts
+
+      request.opts.any? { |key, value| key.to_s == "former" && value }
     end
 
     def temporary_error?(ex)
@@ -396,36 +408,37 @@ module Tremula
       temporary = nil
       final = nil
 
-      if groups.size == 1
-        node, group = groups.first
+      done = Queue.new
+      groups.each do |node, group|
         batch = group.map { |i| requests[i] }
-        res = run_group(node, batch)
-        if res.is_a?(Array)
-          group.each_with_index { |idx, pos| results[idx] = res[pos] }
-        elsif temporary_error?(res)
-          temporary = res
-          failed.concat(group)
-        else
-          final = res
-        end
-      else
-        done = Queue.new
-        groups.each do |node, group|
-          batch = group.map { |i| requests[i] }
-          Thread.new(node, group, batch) do |n, g, b|
-            done.push([g, run_group(n, b)])
+        run = -> { done.push([group, *run_group(node, batch)]) }
+        groups.size == 1 ? run.call : Thread.new(&run)
+      end
+      groups.size.times do
+        group, outcomes, sent = done.pop
+        error = nil
+        again = []
+        group.zip(outcomes) do |idx, outcome|
+          failed_unsent = outcome.is_a?(Exception) && (!sent || outcome.is_a?(NotSentError))
+          if once_only?(requests[idx]) && !failed_unsent
+            # What happens to the others doesn't matter for this one.
+            results[idx] = outcome
+            next
           end
-        end
-        groups.size.times do
-          group, res = done.pop
-          if res.is_a?(Array)
-            group.each_with_index { |idx, pos| results[idx] = res[pos] }
-          elsif temporary_error?(res)
-            temporary = res
-            failed.concat(group)
+          again << idx
+          if outcome.is_a?(Exception)
+            error ||= outcome
           else
-            final = res
+            results[idx] = outcome
           end
+        end
+        next unless error
+
+        if temporary_error?(error)
+          temporary = error
+          failed.concat(again)
+        else
+          final = error
         end
       end
 
@@ -462,10 +475,20 @@ module Tremula
       groups
     end
 
+    # Returns an outcome for each request, and whether they may have been sent.
     def run_group(node, requests)
-      send_to(node) { |client| client.pipeline(requests) }
+      sent = false
+      outcomes = nil
+      send_to(node) do |client|
+        sent = true
+        outcomes = client.pipeline_outcomes(requests)
+        lost = outcomes.find { |outcome| outcome.is_a?(Exception) && !outcome.is_a?(ClientError) && temporary_error?(outcome) }
+        # So that this node is avoided.
+        raise lost if lost
+      end
+      [outcomes, sent]
     rescue StandardError => e
-      e
+      [outcomes || Array.new(requests.length, e), sent]
     end
 
     def repeat_until_done

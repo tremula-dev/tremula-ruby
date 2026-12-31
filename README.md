@@ -109,7 +109,7 @@ client.plugin_attach("orders.*", "order", report: false)       # raises if there
 client.plugin_roll_back("orders.*", "order")
 ```
 
-All of this is on `Tremula::ClusterClient`, too.
+All of this is on `Tremula::ClusterClient`, too. It repeats requests that fail for the time being, but never `plugin_roll_back`, which would undo itself, unless it certainly wasn't sent.
 
 ## Object Mapping (`Tremula::Model`, `Data.define`, `Struct`)
 
