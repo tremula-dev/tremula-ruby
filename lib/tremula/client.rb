@@ -140,14 +140,9 @@ module Tremula
       waiter = Queue.new
       id = register(1) { |new_id| @pending[new_id] = waiter }
 
-      begin
-        write_frames(id, flags, [request])
-        frame = await_queue(waiter, timeout: timeout)
-        unwrap_frame(frame)
-      rescue StandardError
-        @state_mutex.synchronize { @pending.delete(id) }
-        raise
-      end
+      write_frames(id, flags, [request]) { @state_mutex.synchronize { @pending.delete(id) } }
+      # If this is interrupted, the id stays taken until the reply is there. Another request would get it otherwise.
+      unwrap_frame(await_queue(waiter, timeout: timeout))
     end
 
     # Sends a fire-and-forget request with `NO_REPLY` flag and ID `0`.
@@ -162,7 +157,11 @@ module Tremula
     # Sends a batch of requests pipelined on this connection (coalesced write) and
     # returns their results in order.
     def pipeline(requests)
-      pipeline_outcomes(requests).each { |outcome| raise outcome if outcome.is_a?(Exception) }
+      pipeline_outcomes(requests).each_with_index do |outcome, i|
+        # Those before it were sent.
+        raise IOError, outcome.message if outcome.is_a?(NotSentError) && i > 0
+        raise outcome if outcome.is_a?(Exception)
+      end
     end
 
     # Like `pipeline`, but returns what has become of each request: its result, or an exception. Those that
@@ -191,16 +190,17 @@ module Tremula
         @subscriptions[new_id] = sub
       end
 
+      write_frames(id, flags, [req]) { forget_subscription(id) }
+      frame = nil
       begin
-        write_frames(id, flags, [req])
-        sub.acknowledge(unwrap_frame(await_queue(waiter)))
-      rescue StandardError
-        @state_mutex.synchronize do
-          @pending.delete(id)
-          @subscriptions.delete(id)
-        end
-        sub.close_stream
+        frame = await_queue(waiter)
+        sub.acknowledge(unwrap_frame(frame))
+      rescue ClientError, ProtocolError
+        forget_subscription(id)
         raise
+      ensure
+        # Somebody has interrupted this, but the server has the request.
+        end_later(sub, waiter) if frame.nil? && !closed?
       end
       sub
     end
@@ -265,7 +265,7 @@ module Tremula
 
       error = nil
       begin
-        write_frames(id, Frame::FLAG_NONE, requests)
+        write_frames(id, Frame::FLAG_NONE, requests) { @state_mutex.synchronize { @batches.delete(batch) } }
         await_queue(batch.done)
       rescue StandardError => e
         shut_down("Pipeline was interrupted: #{e.message}")
@@ -323,24 +323,55 @@ module Tremula
       highest
     end
 
+    def forget_subscription(id)
+      sub = @state_mutex.synchronize do
+        @pending.delete(id)
+        @subscriptions.delete(id)
+      end
+      sub&.close_stream
+    end
+
+    def end_later(sub, waiter)
+      sub.close_stream
+      Thread.new do
+        unwrap_frame(await_queue(waiter))
+        unsubscribe(sub)
+      rescue ClientError
+        forget_subscription(sub.id)
+      rescue StandardError
+        nil
+      end
+    end
+
+    # Yields if nothing was sent. If only a part was, for example because the thread was interrupted, the
+    # connection is closed, because the server would take the next request for the rest.
     def write_frames(start_id, flags, requests)
+      started = false
+      complete = false
       @write_mutex.synchronize do
         buf = String.new(capacity: 256, encoding: Encoding::BINARY)
         next_id = start_id
         requests.each do |req|
           buf << Frame.encode_request(req, id: next_id, flags: flags)
           if buf.bytesize >= WRITE_CHUNK_SIZE
+            started = true
             write_all(buf)
             buf.clear
           end
           next_id = (next_id + 1) & 0xffff unless next_id == Frame::CONNECTION_ID
         end
+        started = true
         write_all(buf) unless buf.empty?
         @socket.flush if @socket.respond_to?(:flush)
+        complete = true
       rescue IOError, SystemCallError, OpenSSL::SSL::SSLError => e
         shut_down(e.message || "Write failed")
         raise
+      ensure
+        shut_down("Writing was interrupted") if started && !complete
       end
+    ensure
+      yield if block_given? && !started
     end
 
     def write_all(data)

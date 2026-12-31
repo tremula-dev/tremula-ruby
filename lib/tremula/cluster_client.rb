@@ -38,6 +38,9 @@ module Tremula
       "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set", "bit.op", "call"
     ].freeze
 
+    PLUGIN_CHANGES = Set["plugin.attach", "plugin.detach", "plugin.prune"].freeze
+    private_constant :PLUGIN_CHANGES
+
     NodeInfo = Data.define(
       :id, :name, :host, :port, :leaving, :suspended,
       :since, :journal, :version, :formats, :tls_name
@@ -311,6 +314,7 @@ module Tremula
       return execute_write(request) if write_op?(request)
 
       attempts = 0
+      sent_before = false
       loop do
         attempts += 1
         sent = false
@@ -323,8 +327,10 @@ module Tremula
             client.call(request)
           end
         rescue ClientError, IOError, SystemCallError, OpenSSL::SSL::SSLError, NotSentError => e
-          raise if !temporary_error?(e) || attempts >= ATTEMPTS || closed?
-          raise if once_only?(request) && sent && !e.is_a?(NotSentError)
+          sent &&= !e.is_a?(NotSentError)
+          sent_before ||= sent
+          raise_honestly(e, sent_before) if !temporary_error?(e) || attempts >= ATTEMPTS || closed?
+          raise if roll_back?(request) && sent
         end
         try_elsewhere(attempts)
       end
@@ -340,12 +346,14 @@ module Tremula
       snap = current_snapshot
       slots = coerced.map { |req| slot_of(req, snap.router) }
       remaining = (0...coerced.length).to_a
+      sent_before = false
 
       with_write_ids(coerced, slots) do |identified|
-        repeat_until_done do
+        repeat_until_done(-> { sent_before }) do
           cur = current_snapshot
           cur_slots = cur.router.equal?(snap.router) ? slots : coerced.map { |req| slot_of(req, cur.router) }
-          remaining, error = run_groups(cur, identified, cur_slots, remaining, results)
+          remaining, error, sent = run_groups(cur, identified, cur_slots, remaining, results)
+          sent_before ||= sent
           raise error if error
         end
       end
@@ -384,10 +392,22 @@ module Tremula
 
     # Going back to the former version of a plugin exchanges the two, so doing it twice undoes it. It is only
     # repeated if it certainly wasn't sent: even after `TRYAGAIN`, it may have happened.
-    def once_only?(request)
+    def roll_back?(request)
       return false unless request.op == "plugin.attach" && request.opts
 
       request.opts.any? { |key, value| key.to_s == "former" && value }
+    end
+
+    # In a pipeline, none of these is repeated once it may have been sent, because that could undo a later one.
+    def changes_plugins?(request)
+      PLUGIN_CHANGES.include?(request.op)
+    end
+
+    # `NotSentError` promises that nothing has happened, which an earlier attempt or another request may belie.
+    def raise_honestly(error, sent)
+      raise error unless sent && error.is_a?(NotSentError)
+
+      raise IOError, error.message
     end
 
     def temporary_error?(ex)
@@ -401,12 +421,20 @@ module Tremula
     def execute_write(request)
       snap = current_snapshot
       slot = slot_of(request, snap.router)
+      sent = false
       with_write_ids([request], [slot]) do |identified|
-        repeat_until_done do
+        repeat_until_done(-> { sent }) do
           cur = current_snapshot
           cur_slot = cur.router.equal?(snap.router) ? slot : slot_of(request, cur.router)
           node = target(cur, request, cur_slot, writes: true)
-          result = send_to(node) { |client| client.call(identified[0]) }
+          result = send_to(node) do |client|
+            client.call(identified[0])
+          rescue NotSentError
+            raise
+          rescue StandardError
+            sent = true
+            raise
+          end
           cur.mark_written(cur_slot, monotonic_ms) if cur_slot
           return result
         end
@@ -418,6 +446,7 @@ module Tremula
       failed = []
       temporary = nil
       final = nil
+      any_sent = false
 
       done = Queue.new
       groups.each do |node, group|
@@ -427,11 +456,12 @@ module Tremula
       end
       groups.size.times do
         group, outcomes, sent = done.pop
+        any_sent ||= sent && !outcomes.all?(NotSentError)
         error = nil
         again = []
         group.zip(outcomes) do |idx, outcome|
           failed_unsent = outcome.is_a?(Exception) && (!sent || outcome.is_a?(NotSentError))
-          if once_only?(requests[idx]) && !failed_unsent
+          if changes_plugins?(requests[idx]) && !failed_unsent
             # What happens to the others doesn't matter for this one.
             results[idx] = outcome
             next
@@ -462,13 +492,14 @@ module Tremula
 
       raise final if final
 
-      [failed.sort, temporary]
+      [failed.sort, temporary, any_sent]
     end
 
     def by_target(snap, requests, slots, indices)
       written_slots = Set.new
       indices.each do |i|
-        written_slots.add(slots[i]) if write_op?(requests[i])
+        # Changes of plugins have no slot, but an order.
+        written_slots.add(slots[i]) if write_op?(requests[i]) || changes_plugins?(requests[i])
       end
 
       slot_targets = {}
@@ -502,7 +533,8 @@ module Tremula
       [outcomes || Array.new(requests.length, e), sent]
     end
 
-    def repeat_until_done
+    # `sent` tells whether something was sent in an earlier attempt.
+    def repeat_until_done(sent)
       deadline = @write_timeout ? monotonic_ms + (@write_timeout * 1000).to_i : nil
       attempts = 0
       loop do
@@ -511,7 +543,7 @@ module Tremula
           yield
           return
         rescue ClientError, IOError, SystemCallError, OpenSSL::SSL::SSLError, NotSentError => e
-          raise if !temporary_error?(e) || closed? || (deadline && monotonic_ms > deadline)
+          raise_honestly(e, sent.call) if !temporary_error?(e) || closed? || (deadline && monotonic_ms > deadline)
         end
         try_elsewhere(attempts)
       end
