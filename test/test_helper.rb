@@ -7,7 +7,7 @@ require "fileutils"
 require "tremula"
 
 module TremulaTestHelpers
-  DEFAULT_TREMULA_BIN = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula"
+  DEFAULT_TREMULA_BIN = File.expand_path("../../tremula/bin/tremula", __dir__)
 
   def tremula_bin
     ENV.fetch("TREMULA_BIN", DEFAULT_TREMULA_BIN)
