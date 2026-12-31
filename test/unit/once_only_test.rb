@@ -79,6 +79,36 @@ class OnceOnlyTest < Minitest::Test
     end
   end
 
+  def test_a_pipeline_repeats_no_change_of_plugins
+    attach = ["plugin.attach", nil, nil, FORMER.except("former")]
+    requests = [attach, ROLL_BACK, ["plugin.detach", nil, nil, attach[3]], ["plugin.prune"], ["set", "a", 1]]
+    with_cluster do |client, server, on|
+      failures = { "plugin.attach" => [try_again], "set" => [try_again] }
+      on.call { |request| failures[request.op]&.shift || true }
+      error = assert_raises(Tremula::ClientError) { client.pipeline(requests) }
+      assert_equal "TRYAGAIN", error.code
+      assert_equal %w[plugin.attach plugin.attach plugin.detach plugin.prune set set], sent(server)
+
+      # Nobody knows what has become of the attach.
+      failures = { "plugin.attach" => [:hang_up] }
+      assert_raises(IOError) { client.pipeline([attach, ["set", "a", 1]]) }
+      assert_equal %w[plugin.attach set], sent(server)
+    end
+  end
+
+  def test_changes_of_plugins_stay_in_order
+    servers = []
+    servers = Array.new(3) { FakeServer.new { |request| request.op == "cluster.topology" ? FakeServer.topology(servers) : true } }
+    client = Tremula::ClusterClient.new(seeds: servers.map { |server| ["127.0.0.1", server.port] })
+    10.times do
+      client.pipeline([["plugin.attach", nil, nil, {}], ROLL_BACK, ["plugin.prune"]])
+      assert_equal [%w[plugin.attach plugin.attach plugin.prune]], servers.map { |server| sent(server) }.reject(&:empty?)
+    end
+  ensure
+    client&.close
+    servers.each(&:close)
+  end
+
   def test_it_is_not_repeated_because_of_others_in_a_pipeline
     with_cluster do |client, server, on|
       [[["set", "a", 1], ROLL_BACK], [ROLL_BACK, ["set", "a", 1]]].each do |requests|
