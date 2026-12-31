@@ -7,6 +7,8 @@ require_relative "cbor"
 require_relative "frame"
 require_relative "subscription"
 require_relative "commands"
+require_relative "connection_commands"
+require_relative "identified_client"
 
 module Tremula
   # Multiplexed binary CBOR client for Tremula.
@@ -16,6 +18,7 @@ module Tremula
   # pipelines, and live push subscriptions simultaneously.
   class Client
     include Commands
+    include ConnectionCommands
 
     DEFAULT_PORT       = 7420
     MAX_PIPELINE_BATCH = 16_384
@@ -104,6 +107,17 @@ module Tremula
       end
     end
 
+    # This client on behalf of somebody who uses the application, such as `{ "user" => 17 }`. What that means is
+    # up to the gates (see `guides/GATES.md` of the server). It uses the same connection.
+    #
+    # Raises if there is no identity: a request without one is from the application itself, which may do
+    # everything that its token allows.
+    #
+    #   client.with_identity(session.user_id).get("orders.17")
+    def with_identity(identity)
+      IdentifiedClient.new(self, identity)
+    end
+
     def close
       shut_down("Client is closed")
       if @reader_thread && @reader_thread != Thread.current
@@ -121,18 +135,7 @@ module Tremula
     # Accepts either `call(request, forwarded: false, timeout: nil)` or
     # `call(op, path = nil, value = nil, opts = nil, params: nil, forwarded: false, timeout: nil)`.
     def call(op_or_request, path = nil, value = nil, opts = nil, params: nil, forwarded: false, timeout: nil)
-      request =
-        if op_or_request.is_a?(Request)
-          op_or_request
-        else
-          merged_opts = opts
-          if params
-            merged_opts = merged_opts ? merged_opts.dup : {}
-            merged_opts["params"] = params
-          end
-          Request.new(op_or_request, path, value, merged_opts)
-        end
-
+      request = Request.build(op_or_request, path, value, opts, params: params)
       flags = forwarded ? Frame::FLAG_FORWARDED : Frame::FLAG_NONE
       waiter = Queue.new
       id = register(1) { |new_id| @pending[new_id] = waiter }
@@ -147,16 +150,11 @@ module Tremula
       end
     end
 
-    # Prepares a path template on this connection and returns its 6-byte `"PH"` handle.
-    def prepare_path(path)
-      call("path.prepare", path)
-    end
-
     # Sends a fire-and-forget request with `NO_REPLY` flag and ID `0`.
     def send_no_reply(op, path = nil, value = nil, opts = nil)
       raise closed_error if closed?
 
-      request = op.is_a?(Request) ? op : Request.new(op, path, value, opts)
+      request = Request.build(op, path, value, opts)
       write_frames(Frame::CONNECTION_ID, Frame::FLAG_NO_REPLY, [request])
       nil
     end
@@ -177,18 +175,6 @@ module Tremula
     end
 
     # --- Live Push Subscriptions ---
-
-    def watch(path = ".", buffer_size: 64)
-      subscribe(Request.new("watch", path), buffer_size: buffer_size)
-    end
-
-    def stream_follow(path, after: "$", buffer_size: 64)
-      subscribe(Request.new("stream.follow", path, nil, { "after" => after }), buffer_size: buffer_size)
-    end
-
-    def live_query(query_path, buffer_size: 64)
-      subscribe(Request.new("live_query", query_path), buffer_size: buffer_size)
-    end
 
     def subscribe(request, buffer_size: 64, forwarded: false)
       req = Request.coerce(request)

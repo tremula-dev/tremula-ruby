@@ -9,6 +9,7 @@ require_relative "shard_router"
 require_relative "write_id"
 require_relative "client"
 require_relative "commands"
+require_relative "identified_client"
 
 module Tremula
   # Topology-aware Tremula cluster client with automatic slot routing,
@@ -34,7 +35,7 @@ module Tremula
       "set.add", "set.rem",
       "zset.add", "zset.rem", "zset.incr", "zset.pop_min", "zset.pop_max",
       "stream.add", "stream.trim", "stream.group.create", "stream.group.read", "stream.group.ack",
-      "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set", "bit.op"
+      "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set", "bit.op", "call"
     ].freeze
 
     NodeInfo = Data.define(
@@ -215,6 +216,11 @@ module Tremula
       end
     end
 
+    # See `Client#with_identity`.
+    def with_identity(identity)
+      IdentifiedClusterClient.new(self, identity)
+    end
+
     def epoch
       current_snapshot.epoch
     end
@@ -290,18 +296,7 @@ module Tremula
 
     # Executes a single command routed to the appropriate cluster node.
     def call(op_or_request, path = nil, value = nil, opts = nil, params: nil)
-      request =
-        if op_or_request.is_a?(Request)
-          op_or_request
-        else
-          merged_opts = opts
-          if params
-            merged_opts = merged_opts ? merged_opts.dup : {}
-            merged_opts["params"] = params
-          end
-          Request.new(op_or_request, path, value, merged_opts)
-        end
-
+      request = Request.build(op_or_request, path, value, opts, params: params)
       return execute_write(request) if write_op?(request)
 
       attempts = 0

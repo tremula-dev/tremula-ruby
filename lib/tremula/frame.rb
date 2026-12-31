@@ -35,6 +35,14 @@ module Tremula
       self.class.new(@op, @path, @value, new_opts)
     end
 
+    # Takes what `call` does: a request, or the parts of one.
+    def self.build(op_or_request, path = nil, value = nil, opts = nil, params: nil)
+      return op_or_request if op_or_request.is_a?(Request)
+
+      opts = (opts || {}).merge("params" => params) if params
+      new(op_or_request, path, value, opts)
+    end
+
     def self.coerce(item)
       case item
       when Request

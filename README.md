@@ -82,6 +82,35 @@ Tremula::ClusterClient.open(
 end
 ```
 
+## Gates, Objects, and Plugins
+
+On behalf of somebody who uses the application, for clusters with gates that decide about access:
+
+```ruby
+ada = client.with_identity({ "user" => 17 })
+ada.get("orders.1") # raises Tremula::ClientError with the code "DENIED" if that isn't for them
+```
+
+The identity can be anything that CBOR has, and only the gates know what it means. A request without one is from the application itself, so `with_identity(nil)` raises. The view uses the connections of the client, and has all of its operations, except `auth` and `close`. Its identity wins over an option `identity` of a single request.
+
+Having an object do something, with a component that has methods:
+
+```ruby
+client.call_method("sales.shoes.reserve", { "quantity" => 2 }) # raises with the code "REFUSED" if the method says no
+```
+
+Attaching such a component or a gate to objects on all nodes, while they are in use:
+
+```ruby
+order = client.plugin_put(File.binread("order.wasm"))
+client.plugin_attach("orders.*", "order", order, report: true) # only counts what it would refuse
+client.gate_check("orders")                                    # tells what is there already that it would refuse
+client.plugin_attach("orders.*", "order", report: false)       # raises if there is any
+client.plugin_roll_back("orders.*", "order")
+```
+
+All of this is on `Tremula::ClusterClient`, too.
+
 ## Object Mapping (`Tremula::Model`, `Data.define`, `Struct`)
 
 Both `Tremula::Client` and `Tremula::ClusterClient` automatically convert `Tremula::Model`, Ruby 3.2+ `Data.define`, and `Struct` objects in `set`/`merge`, and map results back via `get(..., as:)` or `get_as(...)`:
