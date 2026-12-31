@@ -117,10 +117,16 @@ module Tremula
         @mutex = Mutex.new
         @peers = {}
         @peer_mutexes = {}
+        @closed = false
       end
 
+      # Raises `NotSentError` once this is closed.
       def get(node)
-        existing = @mutex.synchronize { @peers[node.id] }
+        existing = @mutex.synchronize do
+          raise NotSentError, "Client is closed" if @closed
+
+          @peers[node.id]
+        end
         return existing if existing && !existing.closed?
 
         node_mutex = @mutex.synchronize { @peer_mutexes[node.id] ||= Mutex.new }
@@ -129,7 +135,11 @@ module Tremula
           return current if current && !current.closed?
 
           client = connect(node)
-          @mutex.synchronize { @peers[node.id] = client }
+          kept = @mutex.synchronize { @closed ? nil : @peers[node.id] = client }
+          unless kept
+            client.close
+            raise NotSentError, "Client is closed"
+          end
           client
         end
       end
@@ -156,6 +166,7 @@ module Tremula
 
       def close_all
         clients = @mutex.synchronize do
+          @closed = true
           all = @peers.values
           @peers.clear
           @peer_mutexes.clear
@@ -312,7 +323,7 @@ module Tremula
             client.call(request)
           end
         rescue ClientError, IOError, SystemCallError, OpenSSL::SSL::SSLError, NotSentError => e
-          raise if !temporary_error?(e) || attempts >= ATTEMPTS
+          raise if !temporary_error?(e) || attempts >= ATTEMPTS || closed?
           raise if once_only?(request) && sent && !e.is_a?(NotSentError)
         end
         try_elsewhere(attempts)
