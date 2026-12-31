@@ -3,6 +3,8 @@
 require_relative "tremula/version"
 require_relative "tremula/errors"
 require_relative "tremula/cbor"
+require_relative "tremula/mapper"
+require_relative "tremula/model"
 require_relative "tremula/frame"
 require_relative "tremula/shard_router"
 require_relative "tremula/write_id"

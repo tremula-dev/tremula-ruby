@@ -82,6 +82,46 @@ Tremula::ClusterClient.open(
 end
 ```
 
+## Object Mapping (`Tremula::Model`, `Data.define`, `Struct`)
+
+Both `Tremula::Client` and `Tremula::ClusterClient` automatically convert `Tremula::Model`, Ruby 3.2+ `Data.define`, and `Struct` objects in `set`/`merge`, and map results back via `get(..., as:)` or `get_as(...)`:
+
+```ruby
+class CartItem
+  include Tremula::Model
+  attribute :sku, String
+  attribute :qty, Integer, default: 1
+end
+
+class Session
+  include Tremula::Model
+  attribute :user_name, String, as: "name"
+  attribute :views, Integer, default: 0
+  attribute :active, :boolean, default: true
+  attribute :tags, Set, of: String
+  attribute :cart, Array, of: CartItem
+  attribute :created_at, Time, optional: true
+end
+
+session = Session.new(
+  user_name: "Ada",
+  tags: Set["ruby", "vip"],
+  cart: [CartItem.new(sku: "BOOK-1", qty: 2)]
+)
+
+client.set("sessions.s1", session)
+client.incr("sessions.s1.views") # surgical sub-field mutation
+
+loaded = client.get("sessions.s1", as: Session)
+loaded.views      # => 1
+loaded.cart.first # => #<CartItem sku="BOOK-1" qty=2>
+
+# Works with Ruby Data.define and Struct too
+Profile = Data.define(:name, :role)
+client.set("profiles.ada", Profile.new(name: "Ada", role: "admin"))
+client.get_as("profiles.ada", Profile) # => #<data Profile name="Ada", role="admin">
+```
+
 ## Development & Testing
 
 ```bash

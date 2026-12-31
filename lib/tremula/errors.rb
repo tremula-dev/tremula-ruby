@@ -58,4 +58,8 @@ module Tremula
   # guaranteeing it had no side effects on the server.
   class NotSentError < Error
   end
+
+  # Raised when object mapping between Ruby types and Tremula values fails.
+  class MappingError < Error
+  end
 end

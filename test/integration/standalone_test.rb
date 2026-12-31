@@ -356,4 +356,83 @@ class StandaloneIntegrationTest < Minitest::Test
   ensure
     stop_process(pid)
   end
+
+  class MappedCartItem
+    include Tremula::Model
+
+    attribute :sku, String
+    attribute :qty, Integer, default: 1
+  end
+
+  class MappedSession
+    include Tremula::Model
+
+    attribute :user_name, String, as: "user_name"
+    attribute :views, Integer, default: 0
+    attribute :active, :boolean, default: true
+    attribute :tags, Set, of: String
+    attribute :cart, Array, of: MappedCartItem
+    attribute :created_at, Time, optional: true
+  end
+
+  ProfileData = Data.define(:name, :score, :verified)
+  EndpointStruct = Struct.new(:host, :port, keyword_init: true)
+
+  def test_object_mapping_models_data_and_struct
+    port = free_port
+    pid = spawn_tremula(port: port, args: ["--allow-unauthenticated"])
+
+    Tremula::Client.open(host: "127.0.0.1", port: port) do |c|
+      ts = Time.utc(2026, 3, 15, 12, 30, 0)
+      session = MappedSession.new(
+        user_name: "Ada",
+        views: 0,
+        active: true,
+        tags: Set["ruby", "vip"],
+        cart: [
+          MappedCartItem.new(sku: "BOOK-1", qty: 1),
+          MappedCartItem.new(sku: "MECH-KB", qty: 2)
+        ],
+        created_at: ts
+      )
+
+      # Store nested Model and surgically mutate a single sub-field
+      assert_equal true, c.set("sessions.s1", session)
+      assert_equal 1, c.incr("sessions.s1.views")
+
+      loaded = c.get("sessions.s1", as: MappedSession)
+      assert_instance_of MappedSession, loaded
+      assert_equal "Ada", loaded.user_name
+      assert_equal 1, loaded.views
+      assert_equal true, loaded.active
+      assert_equal Set["ruby", "vip"], loaded.tags
+      assert_equal 2, loaded.cart.length
+      assert_instance_of MappedCartItem, loaded.cart[0]
+      assert_equal [MappedCartItem.new(sku: "BOOK-1", qty: 1), MappedCartItem.new(sku: "MECH-KB", qty: 2)], loaded.cart
+      assert_equal ts, loaded.created_at
+
+      # get_as explicit form and missing key -> nil
+      assert_equal loaded, c.get_as("sessions.s1", MappedSession)
+      assert_nil c.get("sessions.nonexistent", as: MappedSession)
+
+      # Filter query mapped directly into typed Array of models
+      multi_qty = c.get("sessions.s1.cart[?(@.qty > 1)]", as: [MappedCartItem])
+      assert_equal [MappedCartItem.new(sku: "MECH-KB", qty: 2)], multi_qty
+
+      # Data.define round-trip + merge
+      profile = ProfileData.new(name: "Grace", score: 100, verified: true)
+      assert_equal true, c.set("profiles.p1", profile)
+      assert_equal profile, c.get("profiles.p1", as: ProfileData)
+
+      assert_equal true, c.merge("profiles.p1", ProfileData.new(name: "Grace Hopper", score: 150, verified: true))
+      assert_equal ProfileData.new(name: "Grace Hopper", score: 150, verified: true), c.get_as("profiles.p1", ProfileData)
+
+      # Struct round-trip
+      endpoint = EndpointStruct.new(host: "10.0.0.5", port: 7420)
+      assert_equal true, c.set("endpoints.primary", endpoint)
+      assert_equal endpoint, c.get("endpoints.primary", as: EndpointStruct)
+    end
+  ensure
+    stop_process(pid)
+  end
 end

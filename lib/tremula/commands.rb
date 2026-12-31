@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "frame"
+require_relative "mapper"
 
 module Tremula
   # Full Tremula command convenience API shared by `Client` and `ClusterClient`.
@@ -85,8 +86,15 @@ module Tremula
 
     # --- Tree Operations ---
 
-    def get(path, params: nil, consistency: nil)
-      call("get", path, nil, build_opts(consistency: consistency), params: params)
+    def get(path, params: nil, consistency: nil, as: nil)
+      value = call("get", path, nil, build_opts(consistency: consistency), params: params)
+      return value if as.nil? || value.nil?
+
+      Mapper.from_value(value, as)
+    end
+
+    def get_as(path, model_class, params: nil, consistency: nil)
+      get(path, params: params, consistency: consistency, as: model_class)
     end
 
     def get_meta(path, params: nil, consistency: nil)
@@ -118,12 +126,12 @@ module Tremula
         if_version: if_version,
         consistency: consistency
       )
-      call("set", path, value, opts, params: params)
+      call("set", path, Mapper.to_value(value), opts, params: params)
     end
 
     def merge(path, value, ttl_ms: nil, ttl_s: nil, expires_at: nil, consistency: nil, params: nil)
       opts = build_opts(ttl_ms: ttl_ms, ttl_s: ttl_s, expires_at: expires_at, consistency: consistency)
-      call("merge", path, value, opts, params: params)
+      call("merge", path, Mapper.to_value(value), opts, params: params)
     end
 
     def del(path, consistency: nil, params: nil)

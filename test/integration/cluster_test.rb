@@ -5,6 +5,26 @@ require "test_helper"
 class ClusterIntegrationTest < Minitest::Test
   include TremulaTestHelpers
 
+  class ClusterCartItem
+    include Tremula::Model
+
+    attribute :sku, String
+    attribute :qty, Integer, default: 1
+  end
+
+  class ClusterSession
+    include Tremula::Model
+
+    attribute :user_name, String, as: "name"
+    attribute :views, Integer, default: 0
+    attribute :active, :boolean, default: true
+    attribute :tags, Set, of: String
+    attribute :cart, Array, of: ClusterCartItem
+    attribute :created_at, Time, optional: true
+  end
+
+  ClusterUserData = Data.define(:name, :tier)
+
   def test_three_node_cluster_routing_consistency_pipeline_and_failover
     require_tremula_bin!
     tmp_dir = Dir.mktmpdir("tremula-ruby-cluster-")
@@ -55,6 +75,34 @@ class ClusterIntegrationTest < Minitest::Test
       assert_equal "alice", cluster.get("sessions.s1.user")
       assert_equal "bob", cluster.get("sessions.s2.user")
       assert_equal "alice", cluster.get("sessions.s1.user", consistency: "primary")
+
+      # Object mapping over ClusterClient: nested Model + surgical incr + Data.define
+      ts = Time.utc(2026, 4, 1, 9, 0, 0)
+      mapped_session = ClusterSession.new(
+        user_name: "Ada",
+        views: 0,
+        active: true,
+        tags: Set["cluster", "ruby"],
+        cart: [ClusterCartItem.new(sku: "SSD-1TB", qty: 2)],
+        created_at: ts
+      )
+      assert_equal true, cluster.set("sessions.s3", mapped_session, consistency: "durable")
+      assert_equal 1, cluster.incr("sessions.s3.views")
+
+      loaded_session = cluster.get("sessions.s3", as: ClusterSession)
+      assert_instance_of ClusterSession, loaded_session
+      assert_equal "Ada", loaded_session.user_name
+      assert_equal 1, loaded_session.views
+      assert_equal true, loaded_session.active
+      assert_equal Set["cluster", "ruby"], loaded_session.tags
+      assert_equal [ClusterCartItem.new(sku: "SSD-1TB", qty: 2)], loaded_session.cart
+      assert_equal ts, loaded_session.created_at
+      assert_equal loaded_session, cluster.get_as("sessions.s3", ClusterSession)
+      assert_nil cluster.get("sessions.missing", as: ClusterSession)
+
+      user_data = ClusterUserData.new(name: "Grace", tier: "enterprise")
+      assert_equal true, cluster.set("users.grace", user_data, consistency: "durable")
+      assert_equal user_data, cluster.get("users.grace", as: ClusterUserData)
 
       # Multi-slot pipeline spanning different slots and nodes
       pipe_results = cluster.pipeline([
